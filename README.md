@@ -1,5 +1,8 @@
 # Cascara Photo Cloud
 
+🌐 **公開URL: https://am10174356-dot.github.io/cascara-photo-cloud/**
+(main ブランチへ push すると GitHub Actions が自動で再デプロイします)
+
 FROM CASCARA 向けの **画像変換・自動仕分けクラウドアプリ**。
 写真をブラウザ上で任意のファイルサイズ・形式・寸法に変換し、クラウド(Supabase)へ
 「産地 ▶ シーン ▶ 撮影日 ▶ カメラ ▶ ファイル形式」の階層で自動仕分け保存します。
