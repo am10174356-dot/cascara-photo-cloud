@@ -12,6 +12,8 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // 静的アセット(pdfjs の worker 等、ビルド前にコピーされるベンダーファイル)
+    "public/**",
   ]),
 ]);
 

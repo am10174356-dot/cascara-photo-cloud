@@ -1,5 +1,6 @@
 import { PhotoMeta } from "@/lib/exif/extract";
 import { OutputFormat } from "@/lib/convert/types";
+import { isRaw } from "@/lib/convert/raw";
 
 export type ItemStatus = "waiting" | "converting" | "done" | "error";
 
@@ -25,6 +26,15 @@ const ACCEPTED = /\.(jpe?g|png|webp|heic|heif)$/i;
 
 export function isAcceptedImage(name: string): boolean {
   return ACCEPTED.test(name);
+}
+
+export function isPdf(name: string): boolean {
+  return /\.pdf$/i.test(name);
+}
+
+/** 変換対象として取り込めるファイル(画像 / PDF / RAW) */
+export function isAcceptedFile(name: string): boolean {
+  return isAcceptedImage(name) || isPdf(name) || isRaw(name);
 }
 
 /** 出力ファイル名(拡張子を変換後形式に差し替え) */

@@ -3,15 +3,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ConvertPool } from "@/lib/convert/pool";
 import { ConvertOptions, FORMAT_LABELS, OutputFormat } from "@/lib/convert/types";
-import { extractMeta } from "@/lib/exif/extract";
+import { extractMeta, PhotoMeta } from "@/lib/exif/extract";
+import { decodeRawPreview, isRaw } from "@/lib/convert/raw";
 import { cameraLabel } from "@/lib/sorter/cameraLabel";
 import { suggestScene } from "@/lib/sorter/suggestScene";
 import {
   QueueItem,
   formatBytes,
-  isAcceptedImage,
+  isAcceptedFile,
+  isPdf,
   outputFilename,
 } from "@/lib/upload/queue";
+import { renderPdfPages, pdfPageFilename } from "@/lib/convert/pdf";
 import { createClient } from "@/lib/supabase/client";
 import { useConfig, sceneKeywords } from "@/lib/library/useConfig";
 import { isDuplicate, savePhoto, sha256 } from "@/lib/upload/save";
@@ -52,6 +55,7 @@ export default function UploadPage() {
   const [originId, setOriginId] = useState<string>("");
   const [running, setRunning] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [loadStatus, setLoadStatus] = useState<string | null>(null);
   const poolRef = useRef<ConvertPool | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
@@ -64,32 +68,111 @@ export default function UploadPage() {
   const setItemExtra = (id: number, patch: Partial<ItemExtra>) =>
     setExtra((prev) => ({ ...prev, [id]: { ...prev[id], ...patch } }));
 
-  const addFiles = useCallback(
-    async (files: File[]) => {
-      const kw = scenes.length ? sceneKeywords(scenes) : undefined;
-      const accepted = files.filter((f) => isAcceptedImage(f.name));
-      const newItems: QueueItem[] = accepted.map((file) => {
-        const relPath =
-          (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
-        const suggested = suggestScene(relPath, kw);
+  // ファイル群をキューに登録し、EXIF をバックグラウンドで抽出して反映する。
+  // entry.meta を渡した場合はそれを使い、抽出はスキップする(RAW: 元ファイルから抽出済み)。
+  const registerItems = useCallback(
+    (
+      entries: { file: File; relPath: string; meta?: PhotoMeta | null }[],
+      kw?: Record<string, string[]>,
+    ) => {
+      const created = entries.map((e) => {
+        const suggested = suggestScene(e.relPath, kw);
         const item: QueueItem = {
           id: nextItemId++,
-          file,
-          relPath,
-          meta: null,
+          file: e.file,
+          relPath: e.relPath,
+          meta: e.meta ?? null,
           suggestedScene: suggested,
           status: "waiting",
         };
         setExtra((prev) => ({ ...prev, [item.id]: { scene: suggested } }));
-        return item;
+        return { item, needsMeta: e.meta === undefined };
       });
-      setItems((prev) => [...prev, ...newItems]);
-      for (const item of newItems) {
-        const meta = await extractMeta(item.file).catch(() => null);
-        setItems((prev) => prev.map((it) => (it.id === item.id ? { ...it, meta } : it)));
-      }
+      setItems((prev) => [...prev, ...created.map((c) => c.item)]);
+      (async () => {
+        for (const { item, needsMeta } of created) {
+          if (!needsMeta) continue;
+          const meta = await extractMeta(item.file).catch(() => null);
+          setItems((prev) => prev.map((it) => (it.id === item.id ? { ...it, meta } : it)));
+        }
+      })();
     },
-    [scenes],
+    [],
+  );
+
+  const addFiles = useCallback(
+    async (files: File[]) => {
+      const kw = scenes.length ? sceneKeywords(scenes) : undefined;
+      const relOf = (f: File) =>
+        (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
+
+      // 通常画像はそのまま登録
+      const images = files.filter(
+        (f) => isAcceptedFile(f.name) && !isPdf(f.name) && !isRaw(f.name),
+      );
+      registerItems(
+        images.map((file) => ({ file, relPath: relOf(file) })),
+        kw,
+      );
+
+      // RAW は埋め込みJPEGプレビューを取り出して登録(EXIF は元RAWから抽出)
+      const raws = files.filter((f) => isRaw(f.name));
+      for (const raw of raws) {
+        try {
+          setLoadStatus(`${raw.name} を読み込み中…`);
+          const preview = await decodeRawPreview(await raw.arrayBuffer());
+          if (!preview) {
+            setLoadStatus(`${raw.name}: プレビューを取得できませんでした(非対応のRAW形式)`);
+            await new Promise((r) => setTimeout(r, 4000));
+            continue;
+          }
+          const meta = await extractMeta(raw).catch(() => null);
+          const file = new File([preview], raw.name, {
+            type: "image/jpeg",
+            lastModified: raw.lastModified,
+          });
+          registerItems([{ file, relPath: relOf(raw), meta }], kw);
+        } catch (err) {
+          setLoadStatus(
+            `${raw.name} の読み込みに失敗しました: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          await new Promise((r) => setTimeout(r, 4000));
+        }
+      }
+
+      // PDF は各ページを画像に描画してから登録
+      const pdfs = files.filter((f) => isPdf(f.name));
+      for (const pdf of pdfs) {
+        try {
+          setLoadStatus(`${pdf.name} を読み込み中…`);
+          const pages = await renderPdfPages(pdf, 2400, (p, t) =>
+            setLoadStatus(`${pdf.name} を読み込み中… ${p}/${t}ページ`),
+          );
+          const baseRel = relOf(pdf);
+          const prefix = baseRel.includes("/")
+            ? baseRel.slice(0, baseRel.lastIndexOf("/") + 1)
+            : "";
+          registerItems(
+            pages.map((pg) => {
+              const name = pdfPageFilename(pdf.name, pg.pageNumber, pg.totalPages);
+              const file = new File([pg.blob], name, {
+                type: "image/png",
+                lastModified: pdf.lastModified,
+              });
+              return { file, relPath: prefix + name };
+            }),
+            kw,
+          );
+        } catch (err) {
+          setLoadStatus(
+            `${pdf.name} の読み込みに失敗しました: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          await new Promise((r) => setTimeout(r, 4000));
+        }
+      }
+      setLoadStatus(null);
+    },
+    [scenes, registerItems],
   );
 
   const onDrop = useCallback(
@@ -265,7 +348,7 @@ export default function UploadPage() {
       <header>
         <h1 className="text-2xl font-bold">画像変換</h1>
         <p className="mt-1 text-sm text-gray-500">
-          写真を選んで、サイズ・形式を変換します(JPEG / PNG / HEIC / WebP 対応)
+          写真・PDF・RAW を選んで、サイズ・形式を変換します(JPEG / PNG / HEIC / WebP / PDF / RAW 対応)
           {configured ? "。変換後はクラウドに自動保存・仕分けされます。" : ""}
         </p>
         {!configured && (
@@ -288,7 +371,8 @@ export default function UploadPage() {
           dragOver ? "border-amber-500 bg-amber-50" : "border-gray-300"
         }`}
       >
-        <p className="text-gray-600">ここに写真やフォルダをドラッグ&ドロップ</p>
+        <p className="text-gray-600">ここに写真・PDF・RAW・フォルダをドラッグ&ドロップ</p>
+        {loadStatus && <p className="mt-2 text-sm text-amber-700">{loadStatus}</p>}
         <div className="mt-4 flex justify-center gap-3">
           <button
             onClick={() => fileInputRef.current?.click()}
@@ -306,7 +390,7 @@ export default function UploadPage() {
         <input
           ref={fileInputRef}
           type="file"
-          accept=".jpg,.jpeg,.png,.webp,.heic,.heif,image/*"
+          accept=".jpg,.jpeg,.png,.webp,.heic,.heif,.pdf,.cr2,.cr3,.nef,.arw,.dng,.raf,.rw2,.orf,image/*,application/pdf"
           multiple
           hidden
           onChange={(e) => {
@@ -622,7 +706,7 @@ async function walkEntry(entry: FileSystemEntry, prefix: string, out: File[]): P
     const file = await new Promise<File>((res, rej) =>
       (entry as FileSystemFileEntry).file(res, rej),
     );
-    if (isAcceptedImage(file.name)) {
+    if (isAcceptedFile(file.name)) {
       Object.defineProperty(file, "webkitRelativePath", {
         value: prefix + file.name,
         configurable: true,
